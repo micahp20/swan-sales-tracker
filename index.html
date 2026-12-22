@@ -1091,6 +1091,12 @@
     font-family: inherit;
   }
   .fee-summary { font-size: 12px; color: var(--gray-600); margin-top: 4px; }
+  .fee-hint {
+    font-size: 12px;
+    color: var(--gray-500);
+    line-height: 1.4;
+    margin: -2px 0 8px;
+  }
   .badge-pay { background: #EEF2FF; color: #3730A3; }
   .badge-dept { background: #E0F2FE; color: #075985; }
   .job-net { font-size: 11px; color: var(--gray-500); margin-top: 2px; }
@@ -1425,7 +1431,8 @@
 
       <div class="form-group" id="f-fees-section">
         <label class="form-label">Fee Deductions <span class="manager-tag">Manager</span></label>
-        <div style="font-size:11px; color:var(--gray-500); margin-bottom:8px;">Deducted from the sale price before commission is calculated.</div>
+        <div style="font-size:11px; color:var(--gray-500); margin-bottom:4px;">Deducted from the sale price before commission is calculated.</div>
+        <div class="fee-hint">5% Financing / 2% Credit Card auto-filled — editable</div>
         <div id="f-fees-list"></div>
         <div class="fee-summary" id="f-fee-summary" style="display:none;"></div>
       </div>
@@ -1698,7 +1705,7 @@ const SUPABASE_CONFIGURED = !!sbClient && !SUPABASE_URL.includes('YOUR-PROJECT-R
 // This number is bumped every time a new build is deployed. The app fetches
 // version.json (deployed alongside this file) and, if the deployed number is
 // higher than APP_VERSION baked in here, shows the "update available" banner.
-const APP_VERSION = 20;
+const APP_VERSION = 21;
 let updateAvailable = false;
 
 async function checkForUpdate() {
@@ -2502,6 +2509,8 @@ function showScreen(name, btn) {
     document.getElementById('f-fees-list').innerHTML = feeInputsHtml('f-fee', {});
     document.getElementById('f-fee-summary').style.display = 'none';
     document.getElementById('f-fees-section').style.display = state.currentRole === 'gm' ? '' : 'none';
+    resetAddFeeOverrides();
+    syncAddFormFees();
     // Reset items list (start with one empty row)
     if (document.querySelectorAll('#f-items-list .item-row').length === 0) {
       addItemRow();
@@ -2769,12 +2778,72 @@ const FEE_TYPES = [
   { key: 'electrical', label: 'Electrical fee' },
   { key: 'other',      label: 'Other fee' },
 ];
+// Swan deducts these off the top before commission is calculated on net sales.
+const AUTO_FEE_RULES = {
+  financing:  { method: 'Financing',    rate: 0.05 },
+  creditCard: { method: 'Credit Card',  rate: 0.02 },
+};
+// Add-sale overrides: once a manager types a custom financing/CC fee, price
+// changes leave that value alone. Changing payment method clears the override.
+const addFeeOverrides = { financing: false, creditCard: false };
+// Edit-sale sync: stay off on load so a saved fee is never clobbered. Turns on
+// after the user changes sale price or payment method.
+let editFeeSync = null;
+
+function roundMoney(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+function formatMoney(n) {
+  return roundMoney(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function resetAddFeeOverrides() {
+  addFeeOverrides.financing = false;
+  addFeeOverrides.creditCard = false;
+}
+function autoFeeAmount(key, price, methods) {
+  const rule = AUTO_FEE_RULES[key];
+  if (!rule) return 0;
+  if (!(methods || []).includes(rule.method)) return 0;
+  const p = Number(price) || 0;
+  if (p <= 0) return 0;
+  return roundMoney(p * rule.rate);
+}
+function applyAutoFeesToInputs(cls, price, methods, overrides, root) {
+  root = root || document;
+  Object.keys(AUTO_FEE_RULES).forEach(key => {
+    if (overrides && overrides[key]) return;
+    const inp = root.querySelector('.' + cls + '[data-fee="' + key + '"]');
+    if (!inp) return;
+    const amount = autoFeeAmount(key, price, methods);
+    inp.value = amount > 0 ? amount.toFixed(2) : '';
+  });
+}
+function mergeAutoFees(existing, price, methods, overrides) {
+  const fees = { ...(existing || {}) };
+  Object.keys(AUTO_FEE_RULES).forEach(key => {
+    if (overrides && overrides[key]) return;
+    const amount = autoFeeAmount(key, price, methods);
+    if (amount > 0) fees[key] = amount;
+    else delete fees[key];
+  });
+  return fees;
+}
+function paymentMethodsChanged(a, b) {
+  const left = [...(a || [])].sort().join('|');
+  const right = [...(b || [])].sort().join('|');
+  return left !== right;
+}
+function syncAddFormFees() {
+  const price = parseFloat((document.getElementById('f-price') || {}).value) || 0;
+  const methods = collectPayment('f-pay');
+  applyAutoFeesToInputs('f-fee', price, methods, addFeeOverrides);
+}
 
 function sumFees(fees) {
   if (!fees) return 0;
   return FEE_TYPES.reduce((s, t) => s + (Number(fees[t.key]) || 0), 0);
 }
-// Commission is calculated on the sale price minus manager-entered fees
+// Commission is calculated on the sale price minus fees
 function netPrice(price, fees) {
   return Math.max(0, (Number(price) || 0) - sumFees(fees));
 }
@@ -2873,7 +2942,7 @@ function updateCommissionTicker() {
   const feeSummary = document.getElementById('f-fee-summary');
   if (feeSummary) {
     if (totalFees > 0) {
-      feeSummary.innerHTML = `Sale $${formatNum(p)} − fees $${formatNum(totalFees)} = <strong style="color:var(--royal);">net $${formatNum(net)}</strong>`;
+      feeSummary.innerHTML = `Sale $${formatMoney(p)} − fees $${formatMoney(totalFees)} = <strong style="color:var(--royal);">net $${formatMoney(net)}</strong>`;
       feeSummary.style.display = 'block';
     } else {
       feeSummary.style.display = 'none';
@@ -2904,6 +2973,7 @@ document.addEventListener('input', (e) => {
       const tierRate = getCommissionRate(p);
       if (tierRate > 0) slider.value = tierRate;
     }
+    syncAddFormFees();
     updateCommissionTicker();
   }
   if (e.target.id === 'f-commission-rate') {
@@ -2911,6 +2981,17 @@ document.addEventListener('input', (e) => {
     updateCommissionTicker();
   }
   if (e.target.classList && e.target.classList.contains('f-fee')) {
+    const key = e.target.dataset.fee;
+    if (key === 'financing' || key === 'creditCard') addFeeOverrides[key] = true;
+    updateCommissionTicker();
+  }
+});
+
+document.addEventListener('change', (e) => {
+  if (e.target.classList && e.target.classList.contains('f-pay')) {
+    // Payment method change re-applies that method's default fee.
+    resetAddFeeOverrides();
+    syncAddFormFees();
     updateCommissionTicker();
   }
 });
@@ -2983,7 +3064,10 @@ async function saveJob() {
   if (!items.length) { alert('Add at least one equipment item'); return; }
 
   const paymentMethods = collectPayment('f-pay');
-  // Fees are manager-only in the UI; commission is on the net (price − fees)
+  // Keep financing / credit-card defaults in sync unless a custom fee was typed.
+  // Reps do not see the fee UI, but the hidden inputs still receive the auto-fill
+  // so commission is calculated on net sales.
+  syncAddFormFees();
   const fees = collectFees('f-fee');
   const commission = (netPrice(price, fees) * commissionRate) / 100;
   // Department the sale belongs to (drives manager visibility)
@@ -3038,6 +3122,7 @@ async function saveJob() {
   document.getElementById('f-payment-group').innerHTML = paymentCheckboxesHtml('f-pay', []);
   document.getElementById('f-fees-list').innerHTML = feeInputsHtml('f-fee', {});
   document.getElementById('f-fee-summary').style.display = 'none';
+  resetAddFeeOverrides();
   const flipNo = document.querySelector('input[name="f-flip"][value="No"]');
   if (flipNo) flipNo.checked = true;
   document.getElementById('f-flip-detail').value = '';
@@ -3489,8 +3574,10 @@ function renderJobEditForm(j) {
     ${state.currentRole === 'gm' ? `
     <div class="form-group">
       <label class="form-label">Fee Deductions <span class="manager-tag">Manager</span></label>
-      <div style="font-size:11px; color:var(--gray-500); margin-bottom:8px;">Deducted from the sale price before commission is calculated.</div>
+      <div style="font-size:11px; color:var(--gray-500); margin-bottom:4px;">Deducted from the sale price before commission is calculated.</div>
+      <div class="fee-hint">5% Financing / 2% Credit Card auto-filled — editable</div>
       <div id="edit-fees-list">${feeInputsHtml('edit-fee', j.fees || {})}</div>
+      <div class="fee-summary" id="edit-fee-summary" style="display:none;"></div>
     </div>` : ''}
 
     <div class="form-group">
@@ -3552,22 +3639,77 @@ function renderAuditFooter(j) {
 
 function attachEditFormHandlers(jobId) {
   const modal = document.getElementById('jobModal');
+  const j = state.jobs.find(x => x.id === jobId);
   const priceInput = modal.querySelector('#edit-price');
   const rateSlider = modal.querySelector('#edit-rate');
   const rateDisplay = modal.querySelector('#editRateDisplay');
   const commissionAmount = modal.querySelector('#editCommissionAmount');
+  const feeSummary = modal.querySelector('#edit-fee-summary');
+
+  // Preserve the saved fee until the user changes price, payment method, or the fee itself.
+  editFeeSync = {
+    jobId,
+    followDefaults: false,
+    overrides: { financing: false, creditCard: false },
+    fees: { ...((j && j.fees) || {}) },
+  };
+
+  function currentEditFees() {
+    if (modal.querySelector('.edit-fee')) return collectFees('edit-fee', modal);
+    return (editFeeSync && editFeeSync.fees) || ((j && j.fees) || {});
+  }
+
+  function syncEditFees() {
+    if (!editFeeSync || !editFeeSync.followDefaults) return;
+    const p = parseFloat(priceInput && priceInput.value) || 0;
+    const methods = collectPayment('edit-payment', modal);
+    if (modal.querySelector('.edit-fee')) {
+      applyAutoFeesToInputs('edit-fee', p, methods, editFeeSync.overrides, modal);
+    }
+    editFeeSync.fees = mergeAutoFees(currentEditFees(), p, methods, editFeeSync.overrides);
+  }
 
   function refresh() {
     const p = parseFloat(priceInput.value) || 0;
     const r = parseFloat(rateSlider.value) || 0;
-    const net = netPrice(p, collectFees('edit-fee', modal));
+    const fees = currentEditFees();
+    const totalFees = sumFees(fees);
+    const net = netPrice(p, fees);
     rateDisplay.textContent = r + '%';
     commissionAmount.textContent = '$' + formatNum((net * r) / 100);
+    if (feeSummary) {
+      if (totalFees > 0) {
+        feeSummary.innerHTML = `Sale $${formatMoney(p)} − fees $${formatMoney(totalFees)} = <strong style="color:var(--royal);">net $${formatMoney(net)}</strong>`;
+        feeSummary.style.display = 'block';
+      } else {
+        feeSummary.style.display = 'none';
+      }
+    }
   }
 
-  if (priceInput) priceInput.addEventListener('input', refresh);
+  if (priceInput) priceInput.addEventListener('input', () => {
+    if (editFeeSync) editFeeSync.followDefaults = true;
+    syncEditFees();
+    refresh();
+  });
   if (rateSlider) rateSlider.addEventListener('input', refresh);
-  modal.querySelectorAll('.edit-fee').forEach(inp => inp.addEventListener('input', refresh));
+  modal.querySelectorAll('.edit-fee').forEach(inp => inp.addEventListener('input', () => {
+    const key = inp.dataset.fee;
+    if (editFeeSync && (key === 'financing' || key === 'creditCard')) {
+      editFeeSync.overrides[key] = true;
+    }
+    refresh();
+  }));
+  modal.querySelectorAll('.edit-payment').forEach(inp => inp.addEventListener('change', () => {
+    if (editFeeSync) {
+      editFeeSync.followDefaults = true;
+      editFeeSync.overrides.financing = false;
+      editFeeSync.overrides.creditCard = false;
+    }
+    syncEditFees();
+    refresh();
+  }));
+  refresh();
 }
 
 function addEditItemRow() {
@@ -3621,8 +3763,18 @@ function collectJobEdits(id) {
   // Payment methods (any editor) + fees (manager-only UI)
   updates.paymentMethods = collectPayment('edit-payment', modal);
   // If the fee UI isn't present (e.g. a rep editing their own job), keep existing fees
+  // unless sale price or payment method changed — then re-apply the default percentages.
   const feeUiPresent = modal.querySelector('.edit-fee');
-  const fees = feeUiPresent ? collectFees('edit-fee', modal) : (j.fees || {});
+  let fees;
+  if (feeUiPresent) {
+    fees = collectFees('edit-fee', modal);
+  } else {
+    const priceChanged = Number(updates.price) !== Number(j.price);
+    const methodsChanged = paymentMethodsChanged(updates.paymentMethods, j.paymentMethods);
+    fees = (priceChanged || methodsChanged)
+      ? mergeAutoFees(j.fees, updates.price, updates.paymentMethods)
+      : (j.fees || {});
+  }
   updates.fees = fees;
 
   // Get rate from slider — commission is on the net (price − fees)
